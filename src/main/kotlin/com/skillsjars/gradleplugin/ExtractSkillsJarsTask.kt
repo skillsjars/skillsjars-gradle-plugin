@@ -217,7 +217,8 @@ abstract class ExtractSkillsJarsTask : DefaultTask() {
     ) {
         logger.lifecycle("Extracting: $artifactName")
 
-        // First pass: find SKILL.md files to identify skill roots
+        // First pass: check every entry's path and find SKILL.md files to identify skill roots, so that a jar with an
+        // unsafe entry is refused before anything of it is written
         val skillRoots = mutableMapOf<String, String>()
         JarFile(jarFile).use { jar ->
             val entries = jar.entries()
@@ -226,6 +227,7 @@ abstract class ExtractSkillsJarsTask : DefaultTask() {
                 val entryName = entry.name
 
                 val relativePath = stripSkillsPrefix(entryName) ?: continue
+                checkSafePath(artifactName, entryName, relativePath)
                 if (entryName.endsWith("/SKILL.md")) {
                     val skillRoot = relativePath.substring(0, relativePath.length - "/SKILL.md".length)
                     val flattenedRoot = skillRoot.replace("/", "__")
@@ -253,7 +255,11 @@ abstract class ExtractSkillsJarsTask : DefaultTask() {
 
                 val (skillRoot, flattenedRoot) = rootEntry
                 val remainder = relativePath.substring(skillRoot.length)
-                val targetPath = outputPath.resolve("$EXTRACTED_SKILL_PREFIX$flattenedRoot").resolve(remainder)
+                val skillDir = outputPath.resolve("$EXTRACTED_SKILL_PREFIX$flattenedRoot").normalize()
+                val targetPath = skillDir.resolve(remainder).normalize()
+                if (!targetPath.startsWith(skillDir) || targetPath == skillDir) {
+                    throw unsafeEntry(artifactName, entryName)
+                }
 
                 val conflictKey = "$EXTRACTED_SKILL_PREFIX$flattenedRoot/$remainder"
                 val existing = extractedPaths[conflictKey]
@@ -274,6 +280,30 @@ abstract class ExtractSkillsJarsTask : DefaultTask() {
             }
         }
     }
+
+    /**
+     * Refuses an entry whose path under the skills prefix could write outside its skill directory: one starting with
+     * `/`, or with an empty, `.` or `..` segment, or a segment holding `\`, `:` or a control character. A directory
+     * entry's trailing `/`, and the directory entry of the prefix itself, are allowed.
+     */
+    private fun checkSafePath(artifactName: String, entryName: String, relativePath: String) {
+        if (relativePath.isEmpty()) return
+        val path = relativePath.removeSuffix("/")
+        val unsafe = path.isEmpty() || path.startsWith("/") || path.split("/").any { segment ->
+            segment.isEmpty() || segment == "." || segment == ".." ||
+                segment.any { it == '\\' || it == ':' || it.isISOControl() }
+        }
+        if (unsafe) throw unsafeEntry(artifactName, entryName)
+    }
+
+    private fun unsafeEntry(artifactName: String, entryName: String) =
+        GradleException(
+            "Refusing to extract $artifactName: its entry ${printable(entryName)} is not a safe path inside a skill"
+        )
+
+    /** The entry name with its control characters escaped, so that a crafted name cannot drive the terminal. */
+    private fun printable(entryName: String): String =
+        entryName.map { if (it.isISOControl()) "\\u%04x".format(it.code) else it.toString() }.joinToString("")
 
     private fun stripSkillsPrefix(entryName: String): String? {
         for (prefix in SKILLS_PREFIXES) {

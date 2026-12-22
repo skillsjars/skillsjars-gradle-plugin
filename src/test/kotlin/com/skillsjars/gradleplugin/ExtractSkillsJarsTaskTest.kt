@@ -376,6 +376,65 @@ class ExtractSkillsJarsTaskTest {
     }
 
     @Test
+    fun `an entry with dot-dot segments is refused and nothing is written outside the output directory`() {
+        assertUnsafeEntryRefused("META-INF/skills/org/repo/skill/../../dotdot-pwned.txt") {
+            File(projectDir, "dotdot-pwned.txt")
+        }
+    }
+
+    @Test
+    fun `an entry with an absolute path after its skill root is refused`() {
+        val target = File(projectDir, "absolute-pwned.txt")
+        assertUnsafeEntryRefused("META-INF/skills/org/repo/skill/${target.absolutePath}") { target }
+    }
+
+    @Test
+    fun `an entry with backslashes is refused`() {
+        assertUnsafeEntryRefused("META-INF/skills/org/repo/skill/..\\..\\..\\backslash-pwned.txt") {
+            File(projectDir, "backslash-pwned.txt")
+        }
+    }
+
+    @Test
+    fun `a jar with directory entries extracts as before`() {
+        setupLocalRepo(
+            "test-skill",
+            skillsPrefix = "META-INF/skills/",
+            extraEntries = listOf("META-INF/", "META-INF/skills/", "META-INF/skills/org/", "META-INF/skills/org/repo/skill/foo/"),
+        )
+        writeSettingsFile()
+        writeBuildFile(dependencies = """skill("com.skillsjars:test-skill:1.0.0")""")
+
+        val outputDir = File(projectDir, "output")
+        val result = runner("extractSkillsJars", "-PoutputDir=${outputDir.absolutePath}").build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":extractSkillsJars")?.outcome)
+        assertEquals("test content", File(outputDir, "skillsjars__org__repo__skill/test.txt").readText())
+        assertEquals("nested content", File(outputDir, "skillsjars__org__repo__skill/foo/nested.txt").readText())
+    }
+
+    /**
+     * Extracts a SkillsJar holding [entryName] after a normal skill, and checks the task refuses it, naming the jar
+     * and the entry, without writing [outside] or any file of the jar.
+     */
+    private fun assertUnsafeEntryRefused(entryName: String, outside: () -> File) {
+        setupLocalRepo("test-skill", skillsPrefix = "META-INF/skills/", extraEntries = listOf(entryName))
+        writeSettingsFile()
+        writeBuildFile(dependencies = """skill("com.skillsjars:test-skill:1.0.0")""")
+
+        val outputDir = File(projectDir, "output")
+        val result = runner("extractSkillsJars", "-PoutputDir=${outputDir.absolutePath}").buildAndFail()
+
+        assertTrue(
+            result.output.contains("Refusing to extract com.skillsjars:test-skill:1.0.0: its entry $entryName"),
+            result.output
+        )
+        assertFalse(outside().exists(), "Nothing should be written outside the output directory")
+        val written = outputDir.walk().filter { it.isFile }.toList()
+        assertTrue(written.isEmpty(), "Nothing of the refused jar should be written: $written")
+    }
+
+    @Test
     fun `extract skillsjars with META-INF skills prefix`() {
         setupLocalRepo("test-skill", skillsPrefix = "META-INF/skills/")
         writeSettingsFile()
@@ -1064,12 +1123,13 @@ class ExtractSkillsJarsTaskTest {
         skillPath: String = "org/repo/skill",
         content: String = "test content",
         dependencies: String = "",
+        extraEntries: List<String> = emptyList(),
     ) {
         val groupPath = group.replace(".", "/")
         val artifactDir = File(projectDir, "repo/$groupPath/$artifactId/$version")
         artifactDir.mkdirs()
 
-        createTestSkillsJar(File(artifactDir, "$artifactId-$version.jar"), skillsPrefix, skillPath, content)
+        createTestSkillsJar(File(artifactDir, "$artifactId-$version.jar"), skillsPrefix, skillPath, content, extraEntries)
 
         File(artifactDir, "$artifactId-$version.pom").writeText(
             """
@@ -1092,6 +1152,7 @@ class ExtractSkillsJarsTaskTest {
         skillsPrefix: String = "META-INF/resources/skills/",
         skillPath: String = "org/repo/skill",
         content: String = "test content",
+        extraEntries: List<String> = emptyList(),
     ) {
         JarOutputStream(FileOutputStream(file)).use { jos ->
             // Add SKILL.md marker
@@ -1108,6 +1169,13 @@ class ExtractSkillsJarsTaskTest {
             jos.putNextEntry(JarEntry("$skillsPrefix$skillPath/foo/nested.txt"))
             jos.write("nested content".toByteArray())
             jos.closeEntry()
+
+            // Add entries after the others, so that refusing them shows nothing of the jar was written first
+            for (name in extraEntries) {
+                jos.putNextEntry(JarEntry(name))
+                if (!name.endsWith("/")) jos.write("extra content".toByteArray())
+                jos.closeEntry()
+            }
         }
     }
 }
